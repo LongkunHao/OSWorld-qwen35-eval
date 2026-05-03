@@ -64,7 +64,7 @@ class Qwen35VLAgent:
         add_thought_prefix: bool = False,
         coordinate_type: str = "relative",
         api_backend: str = "openai",
-        image_max: int = 20,
+        image_max: int = 3,
         fold_size: int = 10,
         collapse_text: Optional[str] = None,
     ):

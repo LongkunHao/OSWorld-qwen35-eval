@@ -43,12 +43,18 @@ class DockerProvider(Provider):
         
         # Get Docker container ports
         docker_ports = set()
-        for container in self.client.containers.list():
-            ports = container.attrs['NetworkSettings']['Ports']
-            if ports:
-                for port_mappings in ports.values():
-                    if port_mappings:
-                        docker_ports.update(int(p['HostPort']) for p in port_mappings)
+        for container in self.client.containers.list(all=True):
+            container.reload()
+
+            network_ports = container.attrs.get('NetworkSettings', {}).get('Ports') or {}
+            for port_mappings in network_ports.values():
+                if port_mappings:
+                    docker_ports.update(int(p['HostPort']) for p in port_mappings if p.get('HostPort'))
+
+            host_bindings = container.attrs.get('HostConfig', {}).get('PortBindings') or {}
+            for port_mappings in host_bindings.values():
+                if port_mappings:
+                    docker_ports.update(int(p['HostPort']) for p in port_mappings if p.get('HostPort'))
         
         return system_ports | docker_ports
 
@@ -87,6 +93,10 @@ class DockerProvider(Provider):
     def start_emulator(self, path_to_vm: str, headless: bool, os_type: str):
         # Use a single lock for all port allocation and container startup
         lock = FileLock(str(self.lock_file), timeout=LOCK_TIMEOUT)
+        container_labels = {
+            "osworld.provider": "docker",
+            "osworld.pid": str(os.getpid()),
+        }
         
         try:
             with lock:
@@ -123,6 +133,7 @@ class DockerProvider(Provider):
                         9222: self.chromium_port,
                         8080: self.vlc_port
                     },
+                    labels=container_labels,
                     detach=True
                 )
 
@@ -139,6 +150,14 @@ class DockerProvider(Provider):
                     self.container.stop()
                     self.container.remove()
                 except:
+                    pass
+            for container in self.client.containers.list(
+                all=True,
+                filters={"label": [f"osworld.pid={os.getpid()}", "osworld.provider=docker"]},
+            ):
+                try:
+                    container.remove(force=True)
+                except Exception:
                     pass
             raise e
 
