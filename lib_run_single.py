@@ -1,15 +1,31 @@
 import datetime
+import importlib
 import json
 import logging
 import os
 import time
-from wrapt_timeout_decorator import *
+from typing import Any, Dict, List, Tuple
+try:
+    _timeout_module = importlib.import_module("wrapt_timeout_decorator")
+except ModuleNotFoundError:
+    _timeout_module = None
+if _timeout_module is not None:
+    globals().update(
+        {
+            name: getattr(_timeout_module, name)
+            for name in dir(_timeout_module)
+            if not name.startswith("_")
+        }
+    )
 from lib_results_logger import log_task_completion
 
 logger = logging.getLogger("desktopenv.experiment")
 
 
 def run_single_example(agent, env, example, max_steps, instruction, args, example_result_dir, scores):
+    if getattr(agent, "src_enabled", False):
+        return run_single_example_src(agent, env, example, max_steps, instruction, args, example_result_dir, scores)
+
     runtime_logger = setup_logger(example, example_result_dir)
 
     # Reset environment first to get fresh VM IP
@@ -69,6 +85,267 @@ def run_single_example(agent, env, example, max_steps, instruction, args, exampl
     # Log task completion to results.json
     log_task_completion(example, result, example_result_dir, args)
     
+    env.controller.end_recording(os.path.join(example_result_dir, "recording.mp4"))
+
+
+def _src_write_event(example_result_dir: str, payload: Dict[str, Any]) -> None:
+    payload = {"timestamp": datetime.datetime.now().strftime("%Y%m%d@%H%M%S%f"), **payload}
+    with open(os.path.join(example_result_dir, "src_events.jsonl"), "a", encoding="utf-8") as file_obj:
+        file_obj.write(json.dumps(payload, ensure_ascii=False))
+        file_obj.write("\n")
+
+
+def _src_save_step(
+    *,
+    example_result_dir: str,
+    logical_step_idx: int,
+    action_timestamp: str,
+    action: str,
+    response: str,
+    reward: float,
+    done: bool,
+    info: Dict[str, Any],
+    obs: Dict[str, Any],
+    phase: str,
+    extra: Dict[str, Any] | None = None,
+) -> None:
+    safe_phase = phase.replace("/", "_")
+    screenshot_name = f"step_{logical_step_idx + 1}_{safe_phase}_{action_timestamp}.png"
+    with open(os.path.join(example_result_dir, screenshot_name), "wb") as file_obj:
+        file_obj.write(obs["screenshot"])
+
+    record = {
+        "step_num": logical_step_idx + 1,
+        "src_phase": phase,
+        "action_timestamp": action_timestamp,
+        "action": action,
+        "response": response,
+        "reward": reward,
+        "done": done,
+        "info": info,
+        "screenshot_file": screenshot_name,
+    }
+    if extra:
+        record.update(extra)
+    with open(os.path.join(example_result_dir, "traj.jsonl"), "a", encoding="utf-8") as file_obj:
+        file_obj.write(json.dumps(record, ensure_ascii=False))
+        file_obj.write("\n")
+
+
+def _src_execute_actions(
+    *,
+    env,
+    actions: List[str],
+    response: str,
+    current_obs: Dict[str, Any],
+    logical_step_idx: int,
+    args,
+    example_result_dir: str,
+    phase: str,
+    extra: Dict[str, Any] | None = None,
+) -> Tuple[Dict[str, Any], bool]:
+    obs = current_obs
+    done = False
+    for action in actions:
+        action_timestamp = datetime.datetime.now().strftime("%Y%m%d@%H%M%S%f")
+        logger.info("[SRC:%s] Step %d: %s", phase, logical_step_idx + 1, action)
+        obs, reward, done, info = env.step(action, args.sleep_after_execution)
+        logger.info("Reward: %.2f", reward)
+        logger.info("Done: %s", done)
+        _src_save_step(
+            example_result_dir=example_result_dir,
+            logical_step_idx=logical_step_idx,
+            action_timestamp=action_timestamp,
+            action=action,
+            response=response,
+            reward=reward,
+            done=done,
+            info=info,
+            obs=obs,
+            phase=phase,
+            extra=extra,
+        )
+        if done:
+            logger.info("The episode is done.")
+            break
+    return obs, done
+
+
+def _src_reset_and_replay(
+    *,
+    agent,
+    env,
+    example: Dict[str, Any],
+    prefix_actions: List[List[str]],
+    rollback_abs_step: int,
+    args,
+    example_result_dir: str,
+) -> Dict[str, Any]:
+    _src_write_event(
+        example_result_dir,
+        {
+            "event": "rollback_start",
+            "rollback_abs_step": rollback_abs_step,
+            "prefix_steps": len(prefix_actions),
+            "prefix_action_count": sum(len(step_actions) for step_actions in prefix_actions),
+        },
+    )
+    try:
+        env.controller.end_recording(
+            os.path.join(example_result_dir, f"recording_before_rollback_{rollback_abs_step}.mp4")
+        )
+    except Exception:
+        pass
+
+    agent.src_truncate(rollback_abs_step)
+    obs = env.reset(task_config=example)
+    reset_wait = float(os.environ.get("OSWORLD_SRC_RESET_WAIT", getattr(args, "src_reset_wait", 10.0)))
+    if reset_wait > 0:
+        time.sleep(reset_wait)
+    obs = env._get_obs()
+    try:
+        env.controller.start_recording()
+    except Exception:
+        pass
+
+    for replay_step_idx, step_actions in enumerate(prefix_actions):
+        for action in step_actions:
+            logger.info("[SRC:replay] Step %d: %s", replay_step_idx + 1, action)
+            obs, _, replay_done, _ = env.step(action, args.sleep_after_execution)
+            if replay_done:
+                _src_write_event(
+                    example_result_dir,
+                    {
+                        "event": "replay_stopped_early",
+                        "rollback_abs_step": rollback_abs_step,
+                        "replay_step": replay_step_idx,
+                        "action": action,
+                    },
+                )
+                return obs
+    _src_write_event(
+        example_result_dir,
+        {"event": "rollback_replay_complete", "rollback_abs_step": rollback_abs_step},
+    )
+    return obs
+
+
+def run_single_example_src(agent, env, example, max_steps, instruction, args, example_result_dir, scores):
+    runtime_logger = setup_logger(example, example_result_dir)
+
+    env.reset(task_config=example)
+    try:
+        agent.reset(runtime_logger, vm_ip=env.vm_ip)
+    except Exception:
+        agent.reset(vm_ip=env.vm_ip)
+
+    time.sleep(60)
+    obs = env._get_obs()
+    done = False
+    step_idx = 0
+    branch_start = 0
+    env.controller.start_recording()
+
+    _src_write_event(
+        example_result_dir,
+        {
+            "event": "src_start",
+            "task_id": example.get("id"),
+            "K": getattr(agent, "src_k", None),
+            "max_interventions": getattr(agent, "src_max_interventions", None),
+        },
+    )
+
+    while not done and step_idx < max_steps:
+        response, actions = agent.predict(instruction, obs)
+        if not actions:
+            _src_write_event(
+                example_result_dir,
+                {"event": "empty_student_action", "step_idx": step_idx, "response": response},
+            )
+            break
+
+        obs, done = _src_execute_actions(
+            env=env,
+            actions=actions,
+            response=response,
+            current_obs=obs,
+            logical_step_idx=step_idx,
+            args=args,
+            example_result_dir=example_result_dir,
+            phase="student",
+        )
+        step_idx += 1
+
+        if not agent.src_should_review(branch_start, step_idx, done, max_steps):
+            continue
+
+        decision = agent.src_review_branch(instruction, branch_start, obs)
+        decision_record = decision.to_record()
+        decision_record.update({"branch_start": branch_start, "branch_end": step_idx})
+        _src_write_event(example_result_dir, {"event": "teacher_review", **decision_record})
+
+        if decision.accept:
+            branch_start = step_idx
+            continue
+
+        rollback_abs_step = branch_start + decision.rollback_to
+        prefix_actions = [list(step_actions) for step_actions in agent.action_codes[:rollback_abs_step]]
+        obs = _src_reset_and_replay(
+            agent=agent,
+            env=env,
+            example=example,
+            prefix_actions=prefix_actions,
+            rollback_abs_step=rollback_abs_step,
+            args=args,
+            example_result_dir=example_result_dir,
+        )
+        step_idx = rollback_abs_step
+        done = False
+
+        correction_response, correction_actions = agent.src_correct(instruction, decision.reason, obs)
+        _src_write_event(
+            example_result_dir,
+            {
+                "event": "teacher_correction",
+                "step_idx": step_idx,
+                "reason": decision.reason,
+                "actions": correction_actions,
+                "response": correction_response,
+            },
+        )
+        if not correction_actions:
+            branch_start = step_idx
+            continue
+
+        obs, done = _src_execute_actions(
+            env=env,
+            actions=correction_actions,
+            response=correction_response,
+            current_obs=obs,
+            logical_step_idx=step_idx,
+            args=args,
+            example_result_dir=example_result_dir,
+            phase="teacher_correction",
+            extra={"rollback_reason": decision.reason},
+        )
+        step_idx += 1
+        branch_start = step_idx
+
+    time.sleep(20)
+    result = env.evaluate()
+    logger.info("Result: %.2f", result)
+    scores.append(result)
+    with open(os.path.join(example_result_dir, "result.txt"), "w", encoding="utf-8") as file_obj:
+        file_obj.write(f"{result}\n")
+
+    archive_decision = agent.src_archive_admit(example, result, example_result_dir)
+    if archive_decision is not None:
+        with open(os.path.join(example_result_dir, "src_archive.json"), "w", encoding="utf-8") as file_obj:
+            json.dump(archive_decision, file_obj, indent=2, ensure_ascii=False)
+        _src_write_event(example_result_dir, {"event": "archive_admission", **archive_decision})
+
+    log_task_completion(example, result, example_result_dir, args)
     env.controller.end_recording(os.path.join(example_result_dir, "recording.mp4"))
 
 

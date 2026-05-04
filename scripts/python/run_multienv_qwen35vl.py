@@ -49,7 +49,7 @@ def config() -> argparse.Namespace:
 
     parser.add_argument("--test_config_base_dir", type=str, default="evaluation_examples")
     parser.add_argument("--examples_subdir", type=str, default="examples")
-    parser.add_argument("--history_n", type=int, default=100)
+    parser.add_argument("--history_n", type=int, default=30)
     parser.add_argument(
         "--coord",
         type=str,
@@ -58,8 +58,8 @@ def config() -> argparse.Namespace:
         help="Coordinate system for agent outputs",
     )
     parser.add_argument("--add_thought_prefix", action="store_true")
-    parser.add_argument("--image_max", type=int, default=20)
-    parser.add_argument("--fold_size", type=int, default=10)
+    parser.add_argument("--image_max", type=int, default=3)
+    parser.add_argument("--fold_size", type=int, default=1)
 
     parser.add_argument("--model", type=str, default="qwen35-vl")
     parser.add_argument("--temperature", type=float, default=0.0)
@@ -67,6 +67,20 @@ def config() -> argparse.Namespace:
     parser.add_argument("--max_tokens", type=int, default=32768)
     parser.add_argument("--base_url", type=str, default=None)
     parser.add_argument("--api_key", type=str, default=None)
+
+    parser.add_argument("--enable_src", action="store_true", help="Enable Speculative Rollback Correction.")
+    parser.add_argument("--src_k", type=int, default=3, help="Number of student steps per speculative branch.")
+    parser.add_argument("--src_max_interventions", type=int, default=6)
+    parser.add_argument("--src_reset_wait", type=float, default=10.0, help="Seconds to wait after rollback reset before replay.")
+    parser.add_argument("--src_archive_dir", type=str, default=None)
+    parser.add_argument("--src_archive_max_length", type=int, default=60)
+    parser.add_argument("--src_archive_max_repeat", type=int, default=4)
+    parser.add_argument("--src_teacher_base_url", type=str, default=None)
+    parser.add_argument("--src_teacher_api_key", type=str, default=None)
+    parser.add_argument("--src_teacher_model", type=str, default=None)
+    parser.add_argument("--src_teacher_max_tokens", type=int, default=8192)
+    parser.add_argument("--src_teacher_temperature", type=float, default=0.0)
+    parser.add_argument("--src_review_context_steps", type=int, default=4)
 
     parser.add_argument("--domain", type=str, default="all")
     parser.add_argument("--test_all_meta_path", type=str, default="evaluation_examples/test_nogdrive.json")
@@ -178,6 +192,10 @@ def run_env_tasks(task_queue, run_args: argparse.Namespace, shared_scores: list)
         )
         active_environments.append(env)
 
+        src_archive_dir = run_args.src_archive_dir
+        if run_args.enable_src and not src_archive_dir:
+            src_archive_dir = os.path.join(run_args.result_dir, "qd_archive")
+
         agent = Qwen35VLAgent(
             model=run_args.model,
             max_tokens=run_args.max_tokens,
@@ -189,9 +207,25 @@ def run_env_tasks(task_queue, run_args: argparse.Namespace, shared_scores: list)
             history_n=run_args.history_n,
             image_max=run_args.image_max,
             fold_size=run_args.fold_size,
+            enable_src=run_args.enable_src,
+            src_k=run_args.src_k,
+            src_max_interventions=run_args.src_max_interventions,
+            src_archive_dir=src_archive_dir,
+            src_archive_max_length=run_args.src_archive_max_length,
+            src_archive_max_repeat=run_args.src_archive_max_repeat,
+            src_teacher_base_url=run_args.src_teacher_base_url,
+            src_teacher_api_key=run_args.src_teacher_api_key,
+            src_teacher_model=run_args.src_teacher_model,
+            src_teacher_max_tokens=run_args.src_teacher_max_tokens,
+            src_teacher_temperature=run_args.src_teacher_temperature,
+            src_review_context_steps=run_args.src_review_context_steps,
         )
 
-        logger.info("Process %s started with lightweight Qwen35VLAgent.", current_process().name)
+        logger.info(
+            "Process %s started with lightweight Qwen35VLAgent%s.",
+            current_process().name,
+            " + SRC" if run_args.enable_src else "",
+        )
 
         while True:
             try:

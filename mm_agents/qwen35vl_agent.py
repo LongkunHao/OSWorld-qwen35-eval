@@ -6,7 +6,8 @@ import re
 import time
 from datetime import datetime
 from io import BytesIO
-from typing import Dict, List, Optional, Tuple
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
 
 import openai
 from PIL import Image
@@ -60,13 +61,25 @@ class Qwen35VLAgent:
         temperature: float = 0.0,
         action_space: str = "pyautogui",
         observation_type: str = "screenshot",
-        history_n: int = 100,
+        history_n: int = 30,
         add_thought_prefix: bool = False,
         coordinate_type: str = "relative",
         api_backend: str = "openai",
         image_max: int = 3,
         fold_size: int = 10,
         collapse_text: Optional[str] = None,
+        enable_src: bool = False,
+        src_k: int = 3,
+        src_max_interventions: int = 6,
+        src_archive_dir: Optional[str] = None,
+        src_archive_max_length: int = 60,
+        src_archive_max_repeat: int = 4,
+        src_teacher_base_url: Optional[str] = None,
+        src_teacher_api_key: Optional[str] = None,
+        src_teacher_model: Optional[str] = None,
+        src_teacher_max_tokens: int = 8192,
+        src_teacher_temperature: float = 0.0,
+        src_review_context_steps: int = 4,
     ):
         self.platform = platform
         self.model = model
@@ -99,7 +112,38 @@ class Qwen35VLAgent:
         self.observations: List[Dict] = []
         self.responses: List[str] = []
         self.screenshots: List[str] = []
+        self.action_codes: List[List[str]] = []
         self.folded_prefix_k = 0
+
+        self.src_enabled = bool(enable_src)
+        self.src_k = max(1, int(src_k))
+        self.src_max_interventions = max(0, int(src_max_interventions))
+        self.src_teacher_interventions = 0
+        self.src_teacher_decisions: List[Dict[str, Any]] = []
+        self.src_branch_records: List[Dict[str, Any]] = []
+        self.src_teacher = None
+        self.src_archive = None
+
+        if self.src_enabled:
+            from mm_agents.src_teacher_review import TeacherReviewer
+
+            self.src_teacher = TeacherReviewer(
+                base_url=src_teacher_base_url,
+                api_key=src_teacher_api_key,
+                model=src_teacher_model,
+                max_tokens=src_teacher_max_tokens,
+                temperature=src_teacher_temperature,
+                review_context_steps=src_review_context_steps,
+            )
+            if src_archive_dir:
+                from mm_agents.src_qd_archive import QDArchive
+
+                self.src_archive = QDArchive(
+                    Path(src_archive_dir),
+                    max_length=src_archive_max_length,
+                    max_repeat=src_archive_max_repeat,
+                    max_interventions=self.src_max_interventions,
+                )
 
     @staticmethod
     def _py_string(text: str) -> str:
@@ -368,6 +412,7 @@ class Qwen35VLAgent:
             logger.info("Pyautogui code: %s", pyautogui_code)
 
         self.actions.append(low_level_instruction)
+        self.action_codes.append(list(pyautogui_code))
         return response or "", pyautogui_code
 
     def parse_response(
@@ -563,6 +608,204 @@ class Qwen35VLAgent:
         return low_level_instruction, pyautogui_code
 
     @staticmethod
+    def _scale_teacher_action_coordinates(
+        actions: List[str],
+        *,
+        source_size: Tuple[int, int],
+        target_size: Tuple[int, int],
+    ) -> List[str]:
+        source_width, source_height = source_size
+        target_width, target_height = target_size
+        if source_width <= 0 or source_height <= 0:
+            return list(actions)
+        if source_size == target_size:
+            return list(actions)
+
+        pattern = re.compile(
+            r"(pyautogui\.(?:click|rightClick|middleClick|doubleClick|moveTo|dragTo)\(\s*)"
+            r"(-?\d+(?:\.\d+)?)"
+            r"(\s*,\s*)"
+            r"(-?\d+(?:\.\d+)?)"
+        )
+
+        def replace(match: re.Match) -> str:
+            x = int(float(match.group(2)) * target_width / source_width)
+            y = int(float(match.group(4)) * target_height / source_height)
+            return f"{match.group(1)}{x}{match.group(3)}{y}"
+
+        return [pattern.sub(replace, action) if isinstance(action, str) else action for action in actions]
+
+    def src_should_review(self, branch_start: int, current_steps: int, done: bool, max_steps: int) -> bool:
+        if not self.src_enabled:
+            return False
+        if current_steps <= branch_start:
+            return False
+        return (current_steps - branch_start) >= self.src_k or done or current_steps >= max_steps
+
+    def src_truncate(self, n_steps: int) -> None:
+        n_steps = max(0, int(n_steps))
+        del self.screenshots[n_steps:]
+        del self.responses[n_steps:]
+        del self.actions[n_steps:]
+        del self.action_codes[n_steps:]
+        self.folded_prefix_k = min(self.folded_prefix_k, n_steps)
+
+    def _src_review_context(self, branch_start: int):
+        if self.src_teacher is None:
+            return []
+        from mm_agents.src_teacher_review import ReviewContextStep
+
+        context_count = max(0, int(getattr(self.src_teacher, "review_context_steps", 0) or 0))
+        if context_count <= 0 or branch_start <= 0:
+            return []
+        start = max(0, branch_start - context_count)
+        context = []
+        for step_idx in range(start, branch_start):
+            if step_idx >= len(self.screenshots):
+                continue
+            context.append(
+                ReviewContextStep(
+                    absolute_step=step_idx,
+                    screenshot_b64=self.screenshots[step_idx],
+                    action_summary=self.actions[step_idx] if step_idx < len(self.actions) else "",
+                    actions=list(self.action_codes[step_idx]) if step_idx < len(self.action_codes) else [],
+                )
+            )
+        return context
+
+    def src_review_branch(self, instruction: str, branch_start: int, post_obs: Dict):
+        from mm_agents.src_teacher_review import BranchStep, TeacherDecision
+
+        if not self.src_enabled or self.src_teacher is None:
+            return TeacherDecision(accept=True, reason="SRC disabled")
+        if self.src_teacher_interventions >= self.src_max_interventions:
+            return TeacherDecision(accept=True, reason="teacher intervention budget exhausted")
+
+        branch_end = len(self.screenshots)
+        branch = []
+        for step_idx in range(branch_start, branch_end):
+            branch.append(
+                BranchStep(
+                    index_in_branch=step_idx - branch_start,
+                    screenshot_b64=self.screenshots[step_idx],
+                    response=self.responses[step_idx] if step_idx < len(self.responses) else "",
+                    action_summary=self.actions[step_idx] if step_idx < len(self.actions) else "",
+                    actions=list(self.action_codes[step_idx]) if step_idx < len(self.action_codes) else [],
+                )
+            )
+        if not branch:
+            return TeacherDecision(accept=True, reason="empty branch")
+
+        post_branch_screenshot_b64 = process_image(post_obs["screenshot"])
+        decision = self.src_teacher.review(
+            task=instruction,
+            branch_start=branch_start,
+            branch=branch,
+            post_branch_screenshot_b64=post_branch_screenshot_b64,
+            accepted_prefix=self._src_review_context(branch_start),
+        )
+        record = decision.to_record()
+        record.update({"branch_start": branch_start, "branch_end": branch_end})
+        self.src_teacher_decisions.append(record)
+        self.src_branch_records.append(
+            {
+                "branch_start": branch_start,
+                "branch_end": branch_end,
+                "steps": [
+                    {
+                        "absolute_step": branch_start + step.index_in_branch,
+                        "action_summary": step.action_summary,
+                        "actions": step.actions,
+                    }
+                    for step in branch
+                ],
+                "decision": record,
+            }
+        )
+        if not decision.accept:
+            self.src_teacher_interventions += 1
+        return decision
+
+    def _src_previous_actions_text(self) -> str:
+        if not self.actions:
+            return "None"
+        return "\n".join(f"Step {idx + 1}: {action}" for idx, action in enumerate(self.actions))
+
+    def _src_action_summary_from_actions(self, actions: List[str]) -> str:
+        if not actions:
+            return "No corrective action"
+        first_action = actions[0]
+        if first_action == "DONE":
+            return "Task completed"
+        if first_action == "WAIT":
+            return "Wait for the interface"
+        if first_action == "FAIL":
+            return "Report failure"
+        match = re.search(r"pyautogui\.([A-Za-z_]+)", first_action)
+        if match:
+            return f"Perform {match.group(1)} action"
+        return "Perform corrective action"
+
+    def src_correct(self, instruction: str, rollback_reason: str, obs: Dict) -> Tuple[str, List[str]]:
+        if not self.src_enabled or self.src_teacher is None:
+            return "", []
+
+        screenshot_bytes = obs["screenshot"]
+        original_img = Image.open(BytesIO(screenshot_bytes))
+        original_width, original_height = original_img.size
+        processed_b64 = process_image(screenshot_bytes)
+        processed_img = Image.open(BytesIO(base64.b64decode(processed_b64)))
+        processed_width, processed_height = processed_img.size
+
+        correction = self.src_teacher.correct(
+            task=instruction,
+            current_screenshot_b64=processed_b64,
+            previous_actions=self._src_previous_actions_text(),
+            rollback_reason=rollback_reason,
+            screen_size=(processed_width, processed_height),
+        )
+        actions = self._scale_teacher_action_coordinates(
+            correction.actions,
+            source_size=(processed_width, processed_height),
+            target_size=(original_width, original_height),
+        )
+        response = correction.response_text()
+        action_summary = correction.action_summary or self._src_action_summary_from_actions(actions)
+        if not actions:
+            return response, []
+
+        self.screenshots.append(processed_b64)
+        self._update_folding_state(len(self.screenshots))
+        self.responses.append(response)
+        self.actions.append(action_summary)
+        self.action_codes.append(list(actions))
+        return response, actions
+
+    def src_archive_admit(self, example: Dict, result: float, example_result_dir: str) -> Optional[Dict[str, Any]]:
+        if not self.src_enabled or self.src_archive is None:
+            return None
+        passed = float(result) > 0.0
+        task_id = str(example.get("id") or Path(example_result_dir).name or "unknown")
+        trajectory = {
+            "instruction": example.get("instruction", ""),
+            "actions_per_step": [list(step_actions) for step_actions in self.action_codes],
+            "action_summaries": list(self.actions),
+            "responses": list(self.responses),
+            "teacher_decisions": list(self.src_teacher_decisions),
+            "branch_records": list(self.src_branch_records),
+            "teacher_interventions": self.src_teacher_interventions,
+            "result": float(result),
+            "result_dir": example_result_dir,
+        }
+        quality_score = float(result) - 0.001 * len(self.action_codes) - 0.01 * self.src_teacher_interventions
+        return self.src_archive.admit(
+            task_id=task_id,
+            passed=passed,
+            trajectory=trajectory,
+            quality_score=quality_score,
+        )
+
+    @staticmethod
     def _extract_content_text(content) -> str:
         if content is None:
             return ""
@@ -642,4 +885,8 @@ class Qwen35VLAgent:
         self.observations = []
         self.responses = []
         self.screenshots = []
+        self.action_codes = []
         self.folded_prefix_k = 0
+        self.src_teacher_interventions = 0
+        self.src_teacher_decisions = []
+        self.src_branch_records = []
